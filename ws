@@ -19,6 +19,11 @@ for name in ENGINE_MODE ENGINE_URL EXPERTS EXPERT_MAP DRAFT KV_FORMAT KV_PAGE_DI
     ROUTE_LOG TELEMETRY_SRC EVAL_SET $(env | sed -n 's/^\(COLI_[A-Za-z0-9_]*\)=.*/\1/p'); do
     if printenv "$name" >/dev/null; then set -- "$@" -e "$name"; fi
 done
+if [ -z "${ENGINE_URL:-}" ]; then
+    port=8000
+    if [ "${ENGINE_MODE:-}" = mock ]; then port=8001; fi
+    set -- "$@" -e "ENGINE_URL=http://127.0.0.1:$port"
+fi
 set -- "$@" coder-ws
 
 while [ "$cmd_count" -gt 0 ]; do
