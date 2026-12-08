@@ -15,6 +15,7 @@ RUN apt-get update \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
       gcc=4:14.2.0-1 \
+      g++=4:14.2.0-1 \
       libc6-dev=2.41-12+deb13u5 \
       make=4.4.1-2 \
       curl=8.14.1-2+deb13u7 \
