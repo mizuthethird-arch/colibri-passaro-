@@ -1,2 +1,4 @@
+# Shell scripts and test fixtures are read inside Linux containers: check out LF everywhere.
+* text=auto eol=lf
 # cmd.exe finds labels unreliably in LF-only batch files: keep CRLF on checkout.
 START-HERE.bat text eol=crlf
