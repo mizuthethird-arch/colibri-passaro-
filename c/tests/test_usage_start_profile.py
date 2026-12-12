@@ -125,13 +125,15 @@ class StopServer(unittest.TestCase):
             self.assertEqual(stuck.calls, [("signal", ctrl_break), ("wait",), ("kill",), ("wait",)])
 
     def test_posix_signals_the_group(self):
+        # signal.SIGKILL and os.killpg do not exist on Windows, where this test also runs
         with mock.patch.object(usp.sys, "platform", "linux"), \
+             mock.patch.object(usp.signal, "SIGKILL", 9, create=True), \
              mock.patch.object(usp.os, "killpg", create=True) as killpg:
             self.assertEqual(usp.spawn_options(), {"start_new_session": True})
             stuck = FakeServer(ends=False)
             usp.stop_server(stuck, timeout=1)
             self.assertEqual([c.args for c in killpg.call_args_list],
-                             [(1234, usp.signal.SIGTERM), (1234, getattr(usp.signal, "SIGKILL", 9))])
+                             [(1234, usp.signal.SIGTERM), (1234, 9)])
 
     def test_a_server_that_already_ended_is_left_alone(self):
         srv = FakeServer(ends=True)
