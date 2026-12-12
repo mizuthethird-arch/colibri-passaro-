@@ -7,8 +7,12 @@ engine with an expert history; qwen38's q38_vocab_init for the draft counts), so
 first answers route to are on the device from the start, not the ones nobody's history put there. The history the engine writes afterwards goes to
 .coli_usage and .coli_vocab as before. The profile run itself starts from no history.
 
+--prompts FILE takes another workload: one request a line, a JSON string (a user prompt) or an
+object with "messages" and optionally "tools". profiles/agentic-coding.jsonl is a coding and tool
+calling set, so the experts an agent routes to are the ones on the card and in RAM.
+
 usage: tools/usage_start_profile.py --model DIR [--coli ./coli] [--port 18490] [--tokens 256]
-       [--out DIR] [ENV=VALUE ...]   (ENV=VALUE: the server's environment, e.g. COLI_CUDA=1)
+       [--prompts FILE] [--out DIR] [ENV=VALUE ...]   (ENV=VALUE: the server's environment, e.g. COLI_CUDA=1)
 """
 import argparse
 import http.client
@@ -65,6 +69,65 @@ PROMPTS = [
 ]
 
 
+MAX_PROMPTS_BYTES = 4 << 20
+ROLES = ("system", "user", "assistant", "tool")
+REQUEST_KEYS = {"messages", "tools"}
+
+
+def check_request(req):
+    """The reason `req` is not a request the profile can send, or None."""
+    if isinstance(req, str):
+        return None if req.strip() else "an empty prompt"
+    if not isinstance(req, dict):
+        return "a JSON string or object"
+    extra = set(req) - REQUEST_KEYS
+    if extra:
+        return "unknown keys " + ", ".join(sorted(extra))
+    messages = req.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return "\"messages\" must be a non-empty list"
+    if not all(isinstance(m, dict) and m.get("role") in ROLES for m in messages):
+        return "every message needs a role among " + ", ".join(ROLES)
+    if "tools" in req and not isinstance(req["tools"], list):
+        return "\"tools\" must be a list"
+    return None
+
+
+def load_requests(path):
+    """The requests to profile with: the forty ordinary prompts without a file, else one a line
+    of `path` (blank lines and lines starting with # are skipped)."""
+    if path is None:
+        return [{"messages": [{"role": "user", "content": p}]} for p in PROMPTS]
+    if os.path.getsize(path) > MAX_PROMPTS_BYTES:
+        raise ValueError(f"{path}: larger than {MAX_PROMPTS_BYTES >> 20} MiB")
+    requests = []
+    with open(path, encoding="utf-8") as f:
+        for number, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"{path} line {number}: not JSON ({error.msg})") from None
+            why = check_request(req)
+            if why:
+                raise ValueError(f"{path} line {number}: {why}")
+            requests.append({"messages": [{"role": "user", "content": req}]} if isinstance(req, str) else req)
+    if not requests:
+        raise ValueError(f"{path}: no requests")
+    return requests
+
+
+def request_body(model, i, req, tokens):
+    """The chat request for the i-th workload entry; a quarter of them thinking."""
+    body = {"model": model, "max_tokens": tokens, "temperature": 0.7, "seed": i, "enable_thinking": i % 4 == 0,
+            "messages": req["messages"]}
+    if req.get("tools"):
+        body["tools"] = req["tools"]
+    return body
+
+
 def request(port, method, path, body=None, timeout=3600):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     c.request(method, path, json.dumps(body) if body is not None else None,
@@ -80,8 +143,13 @@ def main():
     ap.add_argument("--port", type=int, default=18490)
     ap.add_argument("--tokens", type=int, default=256, help="the most tokens an answer takes")
     ap.add_argument("--out", help="where the two files go (default: the model's directory)")
+    ap.add_argument("--prompts", help="the workload, one request a line (default: forty ordinary prompts)")
     ap.add_argument("env", nargs="*", help="ENV=VALUE for the server")
     a = ap.parse_args()
+    try:
+        requests = load_requests(a.prompts)
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))
     out = a.out or a.model
     usage, vocab = os.path.join(out, ".coli_usage.start"), os.path.join(out, ".coli_vocab.start")
     tmp_u, tmp_v = usage + ".tmp", vocab + ".tmp"
@@ -107,14 +175,12 @@ def main():
             time.sleep(1)
         model = json.loads(request(a.port, "GET", "/v1/models")[1])["data"][0]["id"]
         total = 0
-        for i, p in enumerate(PROMPTS):
-            body = {"model": model, "max_tokens": a.tokens, "temperature": 0.7, "seed": i, "enable_thinking": i % 4 == 0,
-                    "messages": [{"role": "user", "content": p}]}
-            status, raw = request(a.port, "POST", "/v1/chat/completions", body)
+        for i, req in enumerate(requests):
+            status, raw = request(a.port, "POST", "/v1/chat/completions", request_body(model, i, req, a.tokens))
             if status != 200:
                 sys.exit(f"request {i}: HTTP {status}")
             total += json.loads(raw).get("usage", {}).get("total_tokens", 0)
-            print(f"{i + 1}/{len(PROMPTS)} requests, {total} tokens", flush=True)
+            print(f"{i + 1}/{len(requests)} requests, {total} tokens", flush=True)
     finally:
         if srv.poll() is None:
             os.killpg(srv.pid, signal.SIGTERM)   # the engine writes its history as it stops
