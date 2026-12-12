@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("usage_start_profile", HERE / "tools" / "usage_start_profile.py")
@@ -85,6 +86,58 @@ class RequestBody(unittest.TestCase):
         plain = usp.request_body("m", 1, {"messages": [{"role": "user", "content": "x"}]}, 64)
         self.assertNotIn("tools", plain)
         self.assertFalse(plain["enable_thinking"])
+
+
+class FakeServer:
+    def __init__(self, ends):
+        self.pid, self.ends, self.calls = 1234, ends, []
+
+    def poll(self):
+        return None
+
+    def send_signal(self, sig):
+        self.calls.append(("signal", sig))
+
+    def kill(self):
+        self.calls.append(("kill",))
+
+    def wait(self, timeout=None):
+        self.calls.append(("wait",))
+        if timeout is not None and not self.ends:
+            raise subprocess.TimeoutExpired("coli", timeout)
+
+
+class StopServer(unittest.TestCase):
+    """Windows has no os.killpg: the profile crashed there at its stop and left the engine running."""
+
+    def test_windows_gets_its_own_group_and_a_ctrl_break(self):
+        ctrl_break = getattr(usp.signal, "CTRL_BREAK_EVENT", 1)
+        with mock.patch.object(usp.sys, "platform", "win32"), \
+             mock.patch.object(usp.subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True), \
+             mock.patch.object(usp.signal, "CTRL_BREAK_EVENT", ctrl_break, create=True), \
+             mock.patch.object(usp.os, "killpg", side_effect=AssertionError("no killpg on Windows"), create=True):
+            self.assertEqual(usp.spawn_options(), {"creationflags": 512})
+            srv = FakeServer(ends=True)
+            usp.stop_server(srv)
+            self.assertEqual(srv.calls, [("signal", ctrl_break), ("wait",)])
+            stuck = FakeServer(ends=False)
+            usp.stop_server(stuck, timeout=1)
+            self.assertEqual(stuck.calls, [("signal", ctrl_break), ("wait",), ("kill",), ("wait",)])
+
+    def test_posix_signals_the_group(self):
+        with mock.patch.object(usp.sys, "platform", "linux"), \
+             mock.patch.object(usp.os, "killpg", create=True) as killpg:
+            self.assertEqual(usp.spawn_options(), {"start_new_session": True})
+            stuck = FakeServer(ends=False)
+            usp.stop_server(stuck, timeout=1)
+            self.assertEqual([c.args for c in killpg.call_args_list],
+                             [(1234, usp.signal.SIGTERM), (1234, getattr(usp.signal, "SIGKILL", 9))])
+
+    def test_a_server_that_already_ended_is_left_alone(self):
+        srv = FakeServer(ends=True)
+        srv.poll = lambda: 0
+        usp.stop_server(srv)
+        self.assertEqual(srv.calls, [])
 
 
 FAKE_COLI = r"""
