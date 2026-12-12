@@ -64,8 +64,21 @@ accepted 1.73 tokens a forward against the MTP head's 1.59 (3.54 against 2.06 on
 cache (`--ram`), and the n-gram table read from the disk a few rows a token. On a 12 GB card:
 
 ```bash
-./coli serve --model qwen4.colibri --gpu 0 --vram 9 --ram 24
+./coli serve --model qwen4.colibri --gpu 0 --vram 9 --ram 12
 ```
+
+**A start profile for agentic coding.** The tier warm-starts from the expert history, and a model
+directory without one starts from `.coli_usage.start` (`COLI_USAGE_START`). For a coding agent, write
+that profile from coding and tool-calling requests, so the experts those route to are the ones on the
+card and in RAM from the first request, and the rest stay on the disk until a miss reads them:
+
+```bash
+python3 c/tools/usage_start_profile.py --model qwen4.colibri --prompts c/profiles/agentic-coding.jsonl COLI_VULKAN=1
+```
+
+`--prompts` takes one request a line: a JSON string (a user prompt) or an object with `messages` and
+`tools`, tool calls and their results included; `c/profiles/agentic-coding.jsonl` holds 20 coding
+prompts and 12 agent turns with five tools.
 
 **Pictures** run on the card as Qwen3.6's do: the tower's blocks on the CUDA card
 (`COLI_CUDA_VISION=0` keeps them on the CPU) and the CUDA and Vulkan chains turn a picture's rows by
