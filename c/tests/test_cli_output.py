@@ -478,6 +478,55 @@ class OmpThreadsForEveryEngineTest(unittest.TestCase):
         engine.write_bytes(b"MZ ... [VK] ... vulkan-1.dll ... libvulkan.so.1 ...")
         return str(engine)
 
+    def assert_vulkan_tier(self, env, gb):
+        """--vram on a Vulkan build: the card's expert tier, and nothing for CUDA."""
+        self.assertEqual((env.get("COLI_VULKAN"), env.get("COLI_VK_TIER_GB")), ("1", gb))
+        self.assertNotIn("CUDA_EXPERT_GB", env)
+        self.assertNotEqual(env.get("COLI_CUDA"), "1")
+
+    def test_vram_on_a_vulkan_build_wins_over_a_saved_tier(self):
+        """An AMD card has no CUDA build: --vram is the one flag that sizes its expert
+        tier, the rest of the experts stay in RAM and on the disk. The flag replaces a
+        COLI_VK_TIER_GB left in the environment, as --gpu replaces COLI_VK_DEV."""
+        for arch in ("qwen38", "qwen36"):
+            with self.subTest(arch=arch):
+                env = self.vulkan_env(arch, None, {"COLI_VK_TIER_GB": "2"}, vram=9.5)
+                self.assert_vulkan_tier(env, "9.5")
+
+    def vram_env(self, arch, cuda, vulkan, **fields):
+        """env_for_engine with --vram 6 on a build mocked as CUDA, Vulkan or CPU-only."""
+        a = self.args(); a.gpu = None; a.vram = 6
+        for key, value in fields.items(): setattr(a, key, value)
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("resource_plan.physical_cpu_count", return_value=6), \
+             mock.patch("resource_plan.performance_core_count", return_value=None), \
+             mock.patch.object(self.coli, "cuda_binary", return_value=cuda), \
+             mock.patch.object(self.coli, "vulkan_binary", return_value=vulkan):
+            return self.coli.env_for_engine(a, arch)
+
+    def test_vram_on_a_cuda_build_still_sizes_the_cuda_tier(self):
+        glm = dict(policy="quality", topp=0, topk=0, repin=0, auto_tier=False)
+        for arch, fields in (("qwen38", {}), ("glm", glm)):
+            with self.subTest(arch=arch):
+                env = self.vram_env(arch, "libcudart.so", False, **fields)
+                self.assertEqual((env["COLI_CUDA"], env["CUDA_EXPERT_GB"]), ("1", "6"))
+                self.assertNotIn("COLI_VK_TIER_GB", env)
+
+    def test_vram_on_a_cpu_only_glm_build_is_refused(self):
+        glm = dict(policy="quality", topp=0, topk=0, repin=0, auto_tier=False)
+        with self.assertRaisesRegex(SystemExit, "--vram needs the CUDA build:.*CUDA=1 or VK=1"):
+            self.vram_env("glm", None, False, **glm)
+
+    def test_vram_on_a_vulkan_build_refuses_a_budget_that_is_not_a_size(self):
+        for bad in (-4, float("nan"), float("inf")):
+            with self.subTest(vram=bad), self.assertRaisesRegex(SystemExit, "positive number of GB"):
+                self.vulkan_env("qwen38", None, vram=bad)
+
+    def test_vram_with_gpu_none_leaves_the_vulkan_tier_alone(self):
+        env = self.vulkan_env("qwen38", "none", vram=8)
+        self.assertEqual(env["COLI_VULKAN"], "0")
+        self.assertNotIn("COLI_VK_TIER_GB", env)
+
     def vulkan_env(self, arch, gpu, environ=None, **fields):
         """env_for_engine for that engine (the GLM path through env_for)."""
         a = self.args(); a.gpu = gpu; a.vram = 0
@@ -515,17 +564,15 @@ class OmpThreadsForEveryEngineTest(unittest.TestCase):
                     self.vulkan_env(arch, "0,1,2", **fields)
                 with self.assertRaisesRegex(SystemExit, "second device must differ"):
                     self.vulkan_env(arch, "0,0", **fields)
-                with self.assertRaisesRegex(SystemExit, "--vram needs the CUDA build:.*COLI_VK_TIER_GB"):
-                    self.vulkan_env(arch, None, vram=4, **fields)
+                tier = self.vulkan_env(arch, None, vram=4, **fields)
+                self.assert_vulkan_tier(tier, "4")
 
     def test_glm_auto_tier_on_a_vulkan_build(self):
         """#2127, GLM with --auto-tier: --vram set CUDA_EXPERT_GB, which a Vulkan engine
-        never reads, where the same flag without --auto-tier is refused; and the plan line
-        said "CPU" while --gpu ran the expert tier on the Vulkan card."""
+        never reads; it sizes the Vulkan expert tier now. And the plan line said "CPU"
+        while --gpu ran the expert tier on the Vulkan card."""
         glm = dict(policy="quality", topp=0, topk=0, repin=0, auto_tier=True,
                    no_tune_profile=True, kv_slots=1)
-        with self.assertRaisesRegex(SystemExit, "--vram needs the CUDA build:.*COLI_VK_TIER_GB"):
-            self.vulkan_env("glm", "0", vram=4, **glm)
         # a device without a name (a vulkaninfo record with none) reads "device"
         for name, label in (("Test GPU", "· Vulkan Test GPU"), (None, "· Vulkan device")):
             plan = {"vulkan": {"name": name, "type": "discrete"},
@@ -540,6 +587,11 @@ class OmpThreadsForEveryEngineTest(unittest.TestCase):
             self.assertEqual((env["COLI_VULKAN"], env["COLI_VK_DEV"]), ("1", "0"))
             self.assertNotIn("CUDA_EXPERT_GB", env)
             self.assertIn(label, err.getvalue())
+            with mock.patch.object(self.coli, "resource_request", return_value=(0, 4096, [0], 0)), \
+                 mock.patch("resource_plan.build_plan", return_value=plan), \
+                 mock.patch("resource_plan.environment_for_plan", side_effect=lambda p, e, *x, **k: e), \
+                 redirect_stderr(io.StringIO()):
+                self.assert_vulkan_tier(self.vulkan_env("glm", "0", vram=4, **glm), "4")
 
     def test_a_cuda_vulkan_build_without_its_dll_takes_gpu_on_vulkan(self):
         """A Windows VK=1 engine that also loads a CUDA backend DLL runs on Vulkan when
@@ -563,10 +615,9 @@ class OmpThreadsForEveryEngineTest(unittest.TestCase):
                     self.assertFalse(self.coli.cuda_binary(str(engine)))
                     self.assertTrue(self.coli.vulkan_binary(str(engine)))
                     env = self.coli.env_for_engine(a, arch)
-                    # --vram names the Vulkan tier's budget, not the CUDA build
+                    # --vram sizes the Vulkan tier, not the CUDA one
                     vram_args = self.args(); vram_args.gpu = None; vram_args.vram = 4
-                    with self.assertRaisesRegex(SystemExit, "--vram needs the CUDA build:.*COLI_VK_TIER_GB"):
-                        self.coli.env_for_engine(vram_args, arch)
+                    self.assert_vulkan_tier(self.coli.env_for_engine(vram_args, arch), "4")
                 self.assertEqual((env["COLI_VULKAN"], env["COLI_VK_DEV"]), ("1", "0"))
                 self.assertNotIn("COLI_CUDA", env)
         # the image fallback is Windows only: on Linux a CUDA build without its runtime
