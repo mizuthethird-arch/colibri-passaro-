@@ -59,6 +59,19 @@ turns at 131072 positions with `--vram 8` kept the chain on the card at 30-50 to
 DFlash2 drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))
 accepted 1.73 tokens a forward against the MTP head's 1.59 (3.54 against 2.06 on code).
 
+**A start profile for agentic coding.** The tier warm-starts from the expert history, and a model
+directory without one starts from `.coli_usage.start` (`COLI_USAGE_START`). For a coding agent, write
+that profile from coding and tool-calling requests, so the experts those route to are the ones on the
+card and in RAM from the first request, and the rest stay on the disk until a miss reads them:
+
+```bash
+python3 c/tools/usage_start_profile.py --model qwen4.colibri --prompts c/profiles/agentic-coding.jsonl COLI_VULKAN=1
+```
+
+`--prompts` takes one request a line: a JSON string (a user prompt) or an object with `messages` and
+`tools`, tool calls and their results included; `c/profiles/agentic-coding.jsonl` holds 20 coding
+prompts and 12 agent turns with five tools.
+
 **Pictures** run on the card as Qwen3.6's do: the tower's blocks on the CUDA card
 (`COLI_CUDA_VISION=0` keeps them on the CPU) and the CUDA and Vulkan chains turn a picture's rows by
 their 3D positions (interleaved M-RoPE), so the prompt and the answer stay on the card; the MTP head and
