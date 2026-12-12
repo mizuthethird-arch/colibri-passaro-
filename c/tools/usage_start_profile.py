@@ -128,6 +128,33 @@ def request_body(model, i, req, tokens):
     return body
 
 
+def spawn_options():
+    """The server in a group of its own, so the stop reaches it and its engine and nothing else."""
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def stop_server(srv, timeout=300):
+    """The graceful stop the server handles (SIGTERM; CTRL_BREAK, read as SIGBREAK, on Windows,
+    which has no process groups to signal), so the engine writes its history; a kill after
+    `timeout` seconds."""
+    if srv.poll() is not None:
+        return
+    if sys.platform == "win32":
+        srv.send_signal(signal.CTRL_BREAK_EVENT)
+    else:
+        os.killpg(srv.pid, signal.SIGTERM)
+    try:
+        srv.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if sys.platform == "win32":
+            srv.kill()
+        else:
+            os.killpg(srv.pid, signal.SIGKILL)
+        srv.wait()
+
+
 def request(port, method, path, body=None, timeout=3600):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     c.request(method, path, json.dumps(body) if body is not None else None,
@@ -162,7 +189,7 @@ def main():
         k, _, v = kv.partition("=")
         env[k] = v
     srv = subprocess.Popen([sys.executable, a.coli, "serve", "--model", a.model, "--host", "127.0.0.1", "--port", str(a.port)],
-                           env=env, start_new_session=True)
+                           env=env, **spawn_options())
     try:
         for _ in range(600):
             try:
@@ -182,13 +209,7 @@ def main():
             total += json.loads(raw).get("usage", {}).get("total_tokens", 0)
             print(f"{i + 1}/{len(requests)} requests, {total} tokens", flush=True)
     finally:
-        if srv.poll() is None:
-            os.killpg(srv.pid, signal.SIGTERM)   # the engine writes its history as it stops
-            try:
-                srv.wait(timeout=300)
-            except subprocess.TimeoutExpired:
-                os.killpg(srv.pid, signal.SIGKILL)
-                srv.wait()
+        stop_server(srv)   # the engine writes its history as it stops
     done = []
     for tmp, final in ((tmp_u, usage), (tmp_v, vocab)):
         if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
