@@ -788,18 +788,17 @@ def env_for_engine(a, arch, plan=None):
                 env["COLI_GPUS"] = gpu
             env.setdefault("CUDA_DENSE", "1")
     if vram and gpu != "none":
-        vulkan_tier_hint = "a Vulkan build sizes its expert tier with COLI_VK_TIER_GB"
-        if arch == "deepseek_v4":
-            if not dsv4_cuda_available(a.model):
-                sys.exit(f"{C.yel}--vram needs the CUDA build:{C.r} " +
-                         (vulkan_tier_hint if vulkan_binary(engine_for_gpu_check(a))
-                          else dsv4_cuda_build_hint()))
-        elif not cuda_binary(engine_for_gpu_check(a)):
+        engine = engine_for_gpu_check(a)
+        cuda = dsv4_cuda_available(a.model) if arch == "deepseek_v4" else cuda_binary(engine)
+        if not cuda and vulkan_binary(engine):
+            vulkan_vram_env(env, vram)
+        elif not cuda:
             sys.exit(f"{C.yel}--vram needs the CUDA build:{C.r} " +
-                     (vulkan_tier_hint if vulkan_binary(engine_for_gpu_check(a))
+                     (dsv4_cuda_build_hint() if arch == "deepseek_v4"
                       else "the engine binary is CPU-only"))
-        env["COLI_CUDA"] = "1"
-        env["CUDA_EXPERT_GB"] = str(vram)
+        else:
+            env["COLI_CUDA"] = "1"
+            env["CUDA_EXPERT_GB"] = str(vram)
     if getattr(a, "auto_tier", False) and family.modality in ("image", "decision"):
         # The tier plan places experts and KV state; an image or decision model
         # has neither, and build_plan would stop on "no safetensors shards".
@@ -989,6 +988,18 @@ def vulkan_gpu_env(e, gpu):
                  f"(the same device twice is the engine's COLI_VK_DEV2 test mode, set by hand)")
     e["COLI_VK_DEV"]=devices[0]
     if len(devices)==2: e["COLI_VK_DEV2"]=devices[1]
+    return e
+
+def vulkan_vram_env(e, vram):
+    """--vram on a Vulkan build (an AMD or Intel card): the GiB of routed experts the
+    card holds (COLI_VK_TIER_GB). The engine caps it at the card's free memory; the
+    other experts stay in the RAM cache and the rest is read from the disk."""
+    gb=float(vram)
+    if not (math.isfinite(gb) and gb>0):
+        sys.exit(f"{C.yel}--vram {vram}:{C.r} the card's budget is a positive number of GB")
+    e["COLI_VULKAN"]="1"
+    e["COLI_VK_TIER_GB"]=f"{gb:g}"
+    e.pop("CUDA_EXPERT_GB",None)
     return e
 
 def vulkan_plan_env(a, vulkan):
@@ -1188,10 +1199,8 @@ def env_for(a):
             e.pop("CUDA_EXPERT_GB",None); e.pop("CUDA_DENSE",None)
         if a.vram and a.gpu!="none":
             # a Vulkan engine never reads CUDA_EXPERT_GB, as below without --auto-tier
-            if not cuda_binary() and vulkan_binary():
-                sys.exit(f"{C.yel}--vram needs the CUDA build:{C.r} "
-                         "a Vulkan build sizes its expert tier with COLI_VK_TIER_GB")
-            e["CUDA_EXPERT_GB"]=str(a.vram)
+            if not cuda_binary() and vulkan_binary(): vulkan_vram_env(e,a.vram)
+            else: e["CUDA_EXPERT_GB"]=str(a.vram)
         try:
             ram,ctx,devices,vram=resource_request(a,e)
             plan=build_plan(a.model,ram,ctx,[] if vulkan else devices,vram,policy=a.policy,
@@ -1325,11 +1334,13 @@ def env_for(a):
                 if a.gpu!="auto": e["COLI_GPUS"]=a.gpu
                 e.setdefault("CUDA_DENSE","1")
         if a.vram and a.gpu!="none":
-            if not cuda_binary():
-                sys.exit(f"{C.yel}--vram needs the CUDA build:{C.r} " +
-                         ("a Vulkan build sizes its expert tier with COLI_VK_TIER_GB" if vulkan_binary()
-                          else "make colibri CUDA=1 (this binary is CPU-only)"))
-            e["COLI_CUDA"]="1"; e["CUDA_EXPERT_GB"]=str(a.vram)
+            if cuda_binary():
+                e["COLI_CUDA"]="1"; e["CUDA_EXPERT_GB"]=str(a.vram)
+            elif vulkan_binary():
+                vulkan_vram_env(e,a.vram)
+            else:
+                sys.exit(f"{C.yel}--vram needs the CUDA build:{C.r} make colibri CUDA=1 or VK=1 "
+                         "(this binary is CPU-only)")
     return e
 
 # ---------- rendering markdown in STREAMING per il terminale ----------
@@ -4417,7 +4428,7 @@ def main():
                         help="ignore a saved measured tuning profile")
     common.add_argument("--ctx",type=int,default=0)
     common.add_argument("--gpu",default=None,help="auto, none, or a device list such as 0,1")
-    common.add_argument("--vram",type=float,default=0,help="total VRAM budget in GB (0=auto)")
+    common.add_argument("--vram",type=float,default=0,help="VRAM budget in GB (0=auto); on a Vulkan build (AMD, Intel) the expert tier's, COLI_VK_TIER_GB")
     common.add_argument("--policy",choices=("quality","balanced","experimental-fast"),
                         default=os.environ.get("COLI_POLICY","quality"),
                         help="resource policy (explicit --topk/--topp overrides warn and proceed)")
