@@ -87,7 +87,7 @@ static struct {
     uint64_t mk_hits, mk_miss; int mk_on;
     /* the dense chain's routed experts (qt_chain_*): residency changes counted, and its
      * forwards in flight, which no swap may touch the tensors of */
-    unsigned epoch; int chain_hold;
+    unsigned epoch; int chain_hold, nres;
     /* the uploader is inside device calls (an allocation, a copy, a free): a chain that holds
      * the tier waits for them to end before its forward (qt_chain_hold) */
     int uploading;
@@ -110,7 +110,7 @@ static QSlot *qs(int layer, int eid){ return &G.slot[(size_t)layer*G.ne + eid]; 
 /* G.mx held: every change of residency goes through here (qt_chain_epoch) */
 static void res_set(QSlot *s, int r){
     if(s->resident==r) return;
-    s->resident=(uint8_t)r; G.epoch++;
+    s->resident=(uint8_t)r; G.epoch++; G.nres += r ? 1 : -1;
     if(G.chg_on){ if(G.chg_n<QT_CHG_CAP) G.chg[G.chg_n++]=(int)(s-G.slot); else G.chg_over=1; }
 }
 /* Expert homes. Default: expert eid lives on device index eid % ndev in every
@@ -407,6 +407,10 @@ static void *uploader(void *arg){
         }
 
         if(!inplace){
+            char ln[64];   /* Ledger (ledger_map.h): an arena slot holds one expert, then another */
+            if(G.wfmt==QT_GGUF && G_arena_on) snprintf(ln,sizeof ln,"experts.dev%d.slot.%d",dv,aslot);
+            else snprintf(ln,sizeof ln,"layers.%d.experts.%d",layer,eid);
+            coli_cuda_ledger_label("weight",ln);
             if(G.wfmt==QT_GGUF && G_arena_on){
                 const size_t ou = G_exact ? G_lou[layer] : G_aoff_u, od = G_exact ? G_lod[layer] : G_aoff_d,
                              sl = G_exact ? G_lsl[layer] : G_aslot;
@@ -441,6 +445,7 @@ static void *uploader(void *arg){
                   && coli_cuda_tensor_upload(&tu, w+mb,   su, 2, G.D,  G.Ih, dv)
                   && coli_cuda_tensor_upload(&td, w+2*mb, sd, 2, G.Ih, G.D,  dv);
             }
+            coli_cuda_ledger_label(NULL,NULL);
         }
         free(w); free(sc);
         if(!ok){
@@ -575,7 +580,7 @@ static int home2(int layer, int eid){ return G_home_layer ? G_layer_dev[layer] :
  * which the hand-written list never did (the 0.7 GB above was the
  * discovery). COLI_PLACE=off keeps today's behaviour: nothing placed. */
 #define QT_OFFER_MAX 1024
-static struct { char name[16]; int layer; size_t bytes; int dev; } G_offer[QT_OFFER_MAX];
+static struct { char name[16]; int layer; size_t bytes; int dev; size_t (*fit)(size_t); } G_offer[QT_OFFER_MAX];
 static int G_offer_n;
 static int G_auto_on;                                  /* auto placement decided */
 static int G_auto_lmh = QT_PLACE_CPU;
@@ -612,7 +617,13 @@ void qt_trunk_offer(const char *component, int layer, size_t bytes){
     if(layer < 0 || layer >= QT_DN_MAX_LAYERS) return;
     snprintf(G_offer[G_offer_n].name, sizeof G_offer[0].name, "%s", component);
     G_offer[G_offer_n].layer = layer; G_offer[G_offer_n].bytes = bytes; G_offer[G_offer_n].dev = QT_PLACE_CPU;
+    G_offer[G_offer_n].fit = NULL;
     G_offer_n++;
+}
+void qt_trunk_offer_fit(const char *component, int layer, size_t bytes, size_t (*fit)(size_t room)){
+    const int n = G_offer_n;
+    qt_trunk_offer(component, layer, bytes);
+    if(G_offer_n > n) G_offer[n].fit = fit;
 }
 
 static int auto_mode(void){
@@ -698,6 +709,11 @@ void qt_trunk_withdraw(const char *why){
 /* qt_reserve: device bytes the engine places after the tier sized itself (qwen36_tier.h) */
 static size_t G_reserve;
 void qt_reserve(size_t bytes){ G_reserve = bytes; }
+static size_t G_mirror_full, G_mirror_least, G_mirror_room = (size_t)-1;
+void qt_reserve_mirror(size_t full, size_t least){ G_mirror_full = full; G_mirror_least = least < full ? least : full; G_mirror_room = full; }
+size_t qt_mirror_room(void){ return G_mirror_room < G_mirror_full ? G_mirror_room : (size_t)-1; }   /* (size_t)-1: nothing taken */
+static size_t (*G_reserve_fn)(size_t, int);
+void qt_reserve_fn(size_t (*fn)(size_t, int)){ G_reserve_fn = fn; }
 /* qt_reserve_short: bytes kept out of a device's expert budget only when it holds fewer than
  * `experts` of them (a chain's staging of the experts the RAM keeps, which with every expert on
  * the card would hold memory for nothing) */
@@ -754,6 +770,13 @@ static void auto_place(int nl, int ne, int topk, const size_t *capacity, const u
              * there (qt_dn_gpu_init), which is worth more than balancing bytes */
             if(!strcmp(G_offer[o].name, "dnout") && G_offer[o].layer < QT_DN_MAX_LAYERS && G_auto_dnp[G_offer[o].layer] != QT_PLACE_CPU)
                 for(int i = 0; i < G.ndev; i++) if(G.dev[i] == G_auto_dnp[G_offer[o].layer] && room[i] >= bytes) di = i;
+            const size_t asked = bytes; int fitted = 0;
+            if(room[di] < bytes && G_offer[o].fit){   /* a size the engine can lower (qt_trunk_offer_fit) */
+                const size_t nb = G_offer[o].fit(room[di]);
+                if(nb && nb <= room[di]){ bytes = G_offer[o].bytes = nb; fitted = 1; }
+                else fprintf(stderr,"[place] auto: %s is not placed -- %.2f GB asked, %.2f GB left on dev %d after the trunk; "
+                                    "the experts take that room\n", G_offer[o].name, bytes/1073741824.0, room[di]/1073741824.0, G.dev[di]);
+            }
             if(room[di] < bytes){ kept++; continue; }
             int k = (int)((bytes + G.exp_bytes - 1) / G.exp_bytes);
             double pm = 0;
@@ -762,6 +785,8 @@ static void auto_place(int nl, int ne, int topk, const size_t *capacity, const u
                 fprintf(stderr,"[place] auto: %s layer %d stays on CPU -- %.1f MB would displace %d experts "
                                "worth %.1f MB/token on dev %d (p_marginal %.3f)\n",
                         G_offer[o].name, G_offer[o].layer, bytes/1048576.0, k, lose/1048576.0, G.dev[di], pm);
+                /* not placed after all: the offer is what was asked again, and the engine takes back what it lowered for it */
+                if(fitted){ G_offer[o].bytes = asked; (void)G_offer[o].fit(0); }
                 kept++; continue;
             }
             G_offer[o].dev = G.dev[di];
@@ -1016,14 +1041,23 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
      * else free minus 1 GB headroom and what the engine reserved (qt_reserve). The heat table is loaded here too (it
      * used to be loaded after the budgets) because the placer prices
      * experts by heat. */
-    size_t capacity[QT_MAX_DEV]; int capdev[QT_MAX_DEV]; int ncap = G.ndev;
+    size_t capacity[QT_MAX_DEV], pcap[QT_MAX_DEV]; int capdev[QT_MAX_DEV]; int ncap = G.ndev;
     const char *bg=getenv("CUDA_EXPERT_GB");
     for(int i=0;i<G.ndev;i++){
         size_t freeb=0,totb=0; coli_cuda_mem_info(G.dev[i],&freeb,&totb);
         capdev[i] = G.dev[i];
         capacity[i] = (bg && strcmp(bg,"auto") && atof(bg)>0)
                    ? (size_t)(atof(bg)*1024.0*1024.0*1024.0)
-                   : (freeb>(1ull<<30)+G_reserve ? freeb-(1ull<<30)-G_reserve : 0);
+                   : (freeb>(1ull<<30)+G_reserve+G_mirror_full ? freeb-(1ull<<30)-G_reserve-G_mirror_full : 0);
+        /* The trunk is placed against the KV mirrors at their least (a short chat's), not the whole context's: the
+         * chain needs every trunk matrix on the card, and a matrix left on the CPU turns it off. Qwen3.8-27B dense
+         * UD-IQ2_XXS at 32768 positions on an RTX 3080 10 GB (8.9 GB free): the whole context's 2 GiB of mirrors out
+         * of the allowance (5.8 GB) left 18 trunk matrices on the CPU, the chain and the MTP head off, the decode
+         * 54.6 -> 10.0 tok/s (#3249). What the trunk takes past the whole-context allowance comes out of the mirrors'
+         * room (qt_mirror_room), which the chain then plans its mirrors for. */
+        pcap[i] = capacity[i];
+        if(i == 0 && G_mirror_full > G_mirror_least && !(bg && strcmp(bg,"auto") && atof(bg)>0))
+            pcap[i] = freeb>(1ull<<30)+G_reserve+G_mirror_least ? freeb-(1ull<<30)-G_reserve-G_mirror_least : 0;
         fprintf(stderr,"[qtier] dev %d: %.1f GB free, allowance %.1f GB\n",
                 G.dev[i], freeb/1073741824.0, capacity[i]/1073741824.0);
     }
@@ -1107,7 +1141,7 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
               fprintf(stderr,"[qtier] homes: layers %d-%d (%d) with their experts and trunk on dev %d\n", lo, hi, n, G.dev[i]);
           }
       } }
-        if(G_offer_n) auto_place(nl, ne, topk, capacity, G.heat0);
+        if(G_offer_n) auto_place(nl, ne, topk, pcap, G.heat0);
         else { G_auto_on = 1; G_auto_lmh = QT_PLACE_CPU; for(int l=0;l<QT_DN_MAX_LAYERS;l++) G_auto_dnp[l]=QT_PLACE_CPU; }
     } else {
         const char *e = getenv("COLI_PLACE");
@@ -1193,10 +1227,52 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
         for(int j=0;j<ncap;j++) if(capdev[j]==G.dev[i]) cap_i = capacity[j];
         G_trunk_bytes[i] = trunk;                 /* by expert-device index, for qt_stats */
         G.budget[i] = G_trunk_only ? 0 : cap_i > trunk ? cap_i - trunk : 0;
+        if(i == 0 && G.dev[0] == capdev[0] && trunk > cap_i && G_mirror_full > G_mirror_least && pcap[0] > cap_i){   /* the trunk into the mirrors' room */
+            const size_t take = trunk - cap_i < G_mirror_full - G_mirror_least ? trunk - cap_i : G_mirror_full - G_mirror_least;
+            G_mirror_room = G_mirror_full - take;
+            fprintf(stderr,"[qtier] dev %d: %.2f GB of the KV mirrors' room to the trunk so that all of it is on the card (%.2f GB "
+                           "left for the mirrors, %.2f GB for the whole context)\n",
+                    G.dev[i], take/1073741824.0, G_mirror_room/1073741824.0, G_mirror_full/1073741824.0);
+        }
+        if(i == 0 && G_reserve_fn){   /* the planned places: out of the room the trunk and every expert leave (#3247) */
+            size_t all_e = 0, left = cap_i > trunk ? cap_i - trunk : 0;
+            if(!G_trunk_only && G.ne > 0){
+                if(G_exact){ for(int l=0;l<G.nl;l++) all_e += (size_t)G.ne*G_lsl[l]; }
+                else all_e = G.exp_bytes*(size_t)G.ne*(size_t)G.nl;
+                left = left > all_e ? left - all_e : 0;
+            }
+            const size_t pl = G_reserve_fn(left, !G_trunk_only && G.ne > 0);
+            if(!G_trunk_only) G.budget[i] = G.budget[i] > pl ? G.budget[i] - pl : 0;
+        }
         /* with exact slots the experts' count at their layers' average slot */
         size_t per = G.exp_bytes;
         if(G_exact){ size_t all=0; for(int l=0;l<G.nl;l++) all+=G_lsl[l]; per = all/(size_t)G.nl; }
-        if(G_reserve_short && G.ndev == 1 && G.budget[i] && per && G.budget[i]/per < G_short_experts){
+        /* The KV mirrors' room, where it alone keeps a GGUF's every expert off the card: what the budget lacks for them
+         * comes out of it, down to its least, and the chain plans its mirror for the rest (qt_mirror_room), growing past
+         * it by taking experts back. Qwen3.6-35B UD-Q4_K_M on an RTX PRO 4000 at its 128K default context kept 2.2 GB
+         * for positions a chat never reaches, 543 of its 10240 experts off the card: a 2670-token prompt at 332 tok/s
+         * and the decode at 96-99, against 4009 and 104-108 with every expert on it (--ctx 16384). */
+        if(i == 0 && G.ndev == 1 && G_exact && G.budget[i] && G_mirror_full > G_mirror_least && !(bg && strcmp(bg,"auto") && atof(bg)>0)){
+            size_t all_m = 0;
+            for(int l=0;l<G.nl;l++) all_m += (size_t)G.ne*G_lsl[l];
+            const size_t margin = (size_t)64 << 20;
+            if(G.budget[i] < all_m && all_m + margin - G.budget[i] <= G_mirror_full - G_mirror_least){
+                const size_t take = all_m + margin - G.budget[i];
+                G.budget[i] += take;
+                G_mirror_room = G_mirror_full - take;
+                fprintf(stderr,"[qtier] dev %d: %.2f GB of the KV mirrors' room to the experts so that every one fits (%.2f GB left "
+                               "for them; they grow past it by taking experts back)\n",
+                        G.dev[i], take/1073741824.0, G_mirror_room/1073741824.0);
+            }
+        }
+        /* the room every routed expert takes, at its own layer's slot with exact slots: the average over every
+         * layer counted the dense ones' (no slot) too, so Flint UD-Q4_K_XL's 18.19 GB looked like room for all
+         * 12032 (12545 at the average) where its arena held 10143; the staging kept nothing, and a 2525-token
+         * prompt's host-pool experts went to the host's step (244 tok/s on an RTX PRO 4000) */
+        size_t all_b = 0;
+        if(G_exact){ for(int l=0;l<G.nl;l++) all_b += (size_t)G.ne*G_lsl[l]; }
+        else all_b = per * G_short_experts;
+        if(G_reserve_short && G.ndev == 1 && G.budget[i] && per && G.budget[i] < all_b){
             G.budget[i] = G.budget[i] > G_reserve_short ? G.budget[i] - G_reserve_short : 0;
             fprintf(stderr,"[qtier] dev %d: %.2f GB kept for a prompt chunk's experts from the host pool (fewer than all %zu fit)\n",
                     G.dev[i], G_reserve_short/1073741824.0, G_short_experts);
@@ -1273,14 +1349,23 @@ fail_storage:
 
 int qt_ready(void){ return G.on; }
 int qt_vision_matmul(float *y, const float *x, const float *w, int rows, int in, int out){
-    if(!G.on || G.ndev < 1) return 0;
-    ColiCudaTensor *t = NULL;
-    int ok = coli_cuda_matmul(&t, y, x, w, NULL, 0, rows, in, out, G.dev[0], 0);
-    if(t) coli_cuda_tensor_free(t);
-    return ok;
+    return G.on && G.ndev > 0 && coli_cuda_vision_linear(G.dev[0], y, x, w, rows, in, out);
 }
 int qt_vision_attention(float *out, const float *qkv, int n, int heads, int D, float scale){
     return G.on && G.ndev > 0 && coli_cuda_vision_attention(G.dev[0], out, qkv, n, heads, D, scale);
+}
+int qt_vision_blocks(float *x, int n, int heads, int D, int inter, float eps, const float *cos_t, const float *sin_t,
+                     const float *const *mats, int count){
+    if(!G.on || G.ndev < 1 || count < 1 || !mats) return 0;
+    ColiCudaVisBlock *b = (ColiCudaVisBlock *)malloc((size_t)count * sizeof *b);
+    if(!b) return 0;
+    for(int l = 0; l < count; l++){
+        const float *const *m = mats + (size_t)l * QT_VIS_MATS;
+        b[l] = (ColiCudaVisBlock){m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]};
+    }
+    int ok = coli_cuda_vision_blocks(G.dev[0], x, n, heads, D, inter, eps, cos_t, sin_t, b, count);
+    free(b);
+    return ok;
 }
 int qt_streaming(void){ return G.on && G_stream; }
 int qt_experts_on(void){
@@ -1289,10 +1374,27 @@ int qt_experts_on(void){
     return 0;
 }
 
-int qt_lmhead_init_fmt(const void *w, const float *sc, int fmt, int I, int O){
-    if(!G_lmh.dev_ok||!G.on||!w||(fmt<100&&!sc)) return 0;
+/* coli_cuda_tensor_upload, or with rows (qwen36_tier.h) a block format a range of rows at a time
+ * through rows' buffer: the host never holds the whole matrix */
+static int qt_upload(ColiCudaTensor **t, const void *w, const QtRows *rows, const float *sc, int fmt, int I, int O, int dev){
+    if(!rows) return coli_cuda_tensor_upload(t, w, sc, fmt, I, O, dev);
+    int step = rows->row_bytes ? (int)(rows->cap / rows->row_bytes) : 0;
+    if(rows->align > 1) step -= step % rows->align;
+    if(fmt < 100 || step < 1) return 0;
+    for(int r0 = 0; r0 < O; r0 += step){
+        const int n = O - r0 < step ? O - r0 : step;
+        if(!rows->read(rows->ctx, r0, n, rows->buf) || !coli_cuda_tensor_upload_rows(t, rows->buf, fmt, I, O, dev, r0, n)){
+            coli_cuda_tensor_free(*t); *t = NULL;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int qt_lmhead_init_fmt(const void *w, const QtRows *rows, const float *sc, int fmt, int I, int O){
+    if(!G_lmh.dev_ok||!G.on||!(w||rows)||(fmt<100&&!sc)) return 0;
     int dev=G_lmh.dev;
-    if(!coli_cuda_tensor_upload(&G_lmh.t,w,sc,fmt,I,O,dev)){
+    if(!qt_upload(&G_lmh.t,w,rows,sc,fmt,I,O,dev)){
         fprintf(stderr,"[lmh] lm_head upload failed -> stays on CPU\n");
         return 0;
     }
@@ -1301,24 +1403,24 @@ int qt_lmhead_init_fmt(const void *w, const float *sc, int fmt, int I, int O){
             O,I,fmt>=100?"the GGUF's blocks":"int8",dev,coli_cuda_tensor_bytes(G_lmh.t)/1073741824.0);
     return 1;
 }
-int qt_lmhead_init(const int8_t *q, const float *sc, int I, int O){ return qt_lmhead_init_fmt(q, sc, 1, I, O); }
+int qt_lmhead_init(const int8_t *q, const float *sc, int I, int O){ return qt_lmhead_init_fmt(q, NULL, sc, 1, I, O); }
 
-int qt_dnproj_init_fmt(int layer, const void *w, const float *sc, int fmt,
+int qt_dnproj_init_fmt(int layer, const void *w, const QtRows *rows, const float *sc, int fmt,
                        int I, int O, int device){
     if(layer < 0 || layer >= QT_DN_MAX_LAYERS) return 0;
-    if(device == QT_PLACE_CPU || !w || (fmt < 100 && !sc)) return 0;
+    if(device == QT_PLACE_CPU || !(w || rows) || (fmt < 100 && !sc)) return 0;
     /* No G.on requirement: the projections are independent of the expert tier,
      * so they can be measured on a card that holds no experts at all. */
-    if(!coli_cuda_tensor_upload(&G_dnp[layer].t, w, sc, fmt, I, O, device)){
+    if(!qt_upload(&G_dnp[layer].t, w, rows, sc, fmt, I, O, device)){
         fprintf(stderr,"[dnp] layer %d upload failed -> stays on CPU\n", layer);
         return 0;
     }
     G_dnp[layer].dev = device; G_dnp[layer].on = 1; G_dnp[layer].fmt = fmt; G_dnp[layer].O = O;
     return 1;
 }
-int qt_dnproj_z_init_fmt(int layer, const void *w, int fmt, int I, int O, int device){
-    if(layer < 0 || layer >= QT_DN_MAX_LAYERS || !G_dnp[layer].on || G_dnp[layer].dev != device || !w || fmt < 100) return 0;
-    if(!coli_cuda_tensor_upload(&G_dnz[layer].t, w, NULL, fmt, I, O, device)){
+int qt_dnproj_z_init_fmt(int layer, const void *w, const QtRows *rows, int fmt, int I, int O, int device){
+    if(layer < 0 || layer >= QT_DN_MAX_LAYERS || !G_dnp[layer].on || G_dnp[layer].dev != device || !(w || rows) || fmt < 100) return 0;
+    if(!qt_upload(&G_dnz[layer].t, w, rows, NULL, fmt, I, O, device)){
         fprintf(stderr,"[dnp] layer %d: z's upload failed -> the in_proj stays on CPU\n", layer);
         coli_cuda_tensor_free(G_dnp[layer].t); G_dnp[layer].t = NULL; G_dnp[layer].on = 0;
         return 0;
@@ -1332,7 +1434,7 @@ ColiCudaTensor *qt_dnproj_z_tensor(int layer, int *dev){
     return G_dnz[layer].t;
 }
 int qt_dnproj_init(int layer, const int8_t *q, const float *sc,
-                   int I, int O, int device){ return qt_dnproj_init_fmt(layer, q, sc, 1, I, O, device); }
+                   int I, int O, int device){ return qt_dnproj_init_fmt(layer, q, NULL, sc, 1, I, O, device); }
 
 /* ---- generic resident dense matrices (Qwen3.8 trunk) -----------------------
  * Same mechanism as lmhead/dnproj -- an int8 per-row tensor resident on one
@@ -1343,11 +1445,11 @@ int qt_dnproj_init(int layer, const int8_t *q, const float *sc,
 #define QT_DENSE_MAX 1024
 static struct { ColiCudaTensor *t; int dev, on, fmt; size_t bytes; } G_dense[QT_DENSE_MAX];
 static int G_dense_n;
-int qt_dense_init_fmt(const void *w, const float *sc, int fmt, int I, int O, int device){
-    if(device == QT_PLACE_CPU || !w || (fmt < 100 && !sc) || I <= 0 || O <= 0) return -1;
+int qt_dense_init_fmt(const void *w, const QtRows *rows, const float *sc, int fmt, int I, int O, int device){
+    if(device == QT_PLACE_CPU || !(w || rows) || (fmt < 100 && !sc) || I <= 0 || O <= 0) return -1;
     if(G_dense_n >= QT_DENSE_MAX) return -1;
     int h = G_dense_n;
-    if(!coli_cuda_tensor_upload(&G_dense[h].t, w, sc, fmt, I, O, device)){
+    if(!qt_upload(&G_dense[h].t, w, rows, sc, fmt, I, O, device)){
         fprintf(stderr,"[dense] upload [%d x %d] to dev %d failed -> stays on CPU\n", O, I, device);
         return -1;
     }
@@ -1355,7 +1457,7 @@ int qt_dense_init_fmt(const void *w, const float *sc, int fmt, int I, int O, int
     G_dense_n++;
     return h;
 }
-int qt_dense_init(const int8_t *q, const float *sc, int I, int O, int device){ return qt_dense_init_fmt(q, sc, 1, I, O, device); }
+int qt_dense_init(const int8_t *q, const float *sc, int I, int O, int device){ return qt_dense_init_fmt(q, NULL, sc, 1, I, O, device); }
 int qt_dense_matmul_batch(int h, float *y, const float *x, int S, int I, int O){
     if(h < 0 || h >= G_dense_n || !G_dense[h].on || S <= 0) return 0;
     if(coli_cuda_matmul(&G_dense[h].t, y, x, NULL, NULL, G_dense[h].fmt, S, I, O, G_dense[h].dev, 0)) return 1;
@@ -1486,7 +1588,7 @@ int qt_lmhead_matmul(float *y, const float *x, int I, int O){
  * resident's buffers while one is in flight (an eviction only clears the flag at once,
  * which moves the epoch; its buffers wait for the hold to drop). The books qt_issue keeps
  * for the experts it serves, qt_chain_count keeps for the chain's. */
-static void qt_lfru_tick_locked(void);
+static void qt_lfru_tick_locked(int skip_full_scan);
 /* ---- the host pool: the RAM cache the device copies a prompt chunk's experts from -------------
  * A prompt chunk routes nearly every expert of a layer, and the CPU's step costs per row while a
  * copy over the bus costs per expert: from a few dozen rows up, copying a layer's non-resident
@@ -1659,23 +1761,33 @@ void qt_chain_hold(int on){
     else if(G.chain_hold>0 && --G.chain_hold==0) pthread_cond_broadcast(&G.cv_take);
     pthread_mutex_unlock(&G.mx);
 }
-void qt_chain_count(int layer,const int *eids,int K){
-    if(!G.on || layer<0 || layer>=G.nl) return;
+static void qt_chain_count_rows_mode(int layer,const int *eids,int rows,int K,int skip_full_scan){
+    if(!G.on || layer<0 || layer>=G.nl || rows<1) return;
     pthread_mutex_lock(&G.mx);
     if(G.th_stop){ pthread_mutex_unlock(&G.mx); return; }
-    if(layer==0) qt_lfru_tick_locked();
-    for(int k=0;k<K;k++){
-        if(eids[k]<0 || eids[k]>=G.ne) continue;
-        QSlot *s=qs(layer,eids[k]);
-        if(s->conv<0xFFFFFFFFu) s->conv++;
-        if(s->resident){ if(s->heat<0xFFFFFFFFu) s->heat++; G.hits[home2(layer,eids[k])]++; }
-        else {
-            G.miss++;
-            if(!G.pm){ G.pm=malloc(QT_PM_CAP*sizeof(int)); G.pm_cap=G.pm?QT_PM_CAP:0; }
-            if(G.pm_n<G.pm_cap && !s->queued && s->g4) G.pm[G.pm_n++]=(int)(s-G.slot);
+    for(int row=0;row<rows;row++){
+        /* Decay and pending moves precede this row's routes, as in a single-row call. */
+        if(layer==0) qt_lfru_tick_locked(skip_full_scan);
+        for(int k=0;k<K;k++){
+            int eid=eids[(size_t)row*K+k];
+            if(eid<0 || eid>=G.ne) continue;
+            QSlot *s=qs(layer,eid);
+            if(s->conv<0xFFFFFFFFu) s->conv++;
+            if(s->resident){ if(s->heat<0xFFFFFFFFu) s->heat++; G.hits[home2(layer,eid)]++; }
+            else {
+                G.miss++;
+                if(!G.pm){ G.pm=malloc(QT_PM_CAP*sizeof(int)); G.pm_cap=G.pm?QT_PM_CAP:0; }
+                if(G.pm_n<G.pm_cap && !s->queued && s->g4) G.pm[G.pm_n++]=(int)(s-G.slot);
+            }
         }
     }
     pthread_mutex_unlock(&G.mx);
+}
+void qt_chain_count_rows(int layer,const int *eids,int rows,int K){
+    qt_chain_count_rows_mode(layer,eids,rows,K,1);
+}
+void qt_chain_count(int layer,const int *eids,int K){
+    qt_chain_count_rows_mode(layer,eids,1,K,0);
 }
 /* The chain's promotions, after a decode-sized step: up to max of the step's misses, the most
  * worth the most first (pm_score: the heat, which carries the history and this conversation,
@@ -2343,7 +2455,7 @@ int qt_counters(QtCounters *out){
     return 1;
 }
 
-static void qt_lfru_tick_locked(void){
+static void qt_lfru_tick_locked(int skip_full_scan){
     if(G_chain_own) return;   /* the chain's to move */
     size_t n=(size_t)G.nl*G.ne;
     G.tick++;
@@ -2359,7 +2471,7 @@ static void qt_lfru_tick_locked(void){
     if(!(G.tick%QT_CONV_DECAY))
         for(size_t i=0;i<n;i++) G.slot[i].conv>>=1;
     replan_drain_locked(QT_REPLAN_PER_TICK);              /* pending re-plan pairs, a few per token */
-    if(G.tick%16) return;
+    if(G.tick%16 || (skip_full_scan && (size_t)G.nres >= n)) return;
     for(int di=0;di<G.ndev;di++){
         int cold=-1, hot=-1; uint32_t ch=0, hh=0;
         for(size_t i=0;i<n;i++){
@@ -2385,6 +2497,9 @@ static void qt_lfru_tick_locked(void){
 }
 
 uint32_t qt_issue(int layer,const int *eids,int K,const float *x){
+    return qt_issue_mode(layer,eids,K,x,0);
+}
+uint32_t qt_issue_mode(int layer,const int *eids,int K,const float *x,int skip_full_scan){
     if(!G.on||K>QT_MAX_ROWS||G_chain_own) return 0;
     uint32_t mask=0;
     ColiCudaTensor *tg[QT_MAX_DEV][QT_MAX_ROWS],*tu[QT_MAX_DEV][QT_MAX_ROWS],*td[QT_MAX_DEV][QT_MAX_ROWS];
@@ -2402,7 +2517,7 @@ uint32_t qt_issue(int layer,const int *eids,int K,const float *x){
      * meet a swap parked on issue_open. */
     if(G_upload_sync) while(G.inflight>0 && !G.th_stop) wait_take_locked();
     if(G.th_stop){ pthread_mutex_unlock(&G.mx); return 0; }
-    if(layer==0) qt_lfru_tick_locked();
+    if(layer==0) qt_lfru_tick_locked(skip_full_scan);
     G.issue_open=1;
     for(int k=0;k<K;k++){
         QSlot *s=qs(layer,eids[k]);
